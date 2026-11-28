@@ -9,61 +9,59 @@ namespace BetterRightLang.Desktop;
 internal static class EditBatch
 {
     internal static readonly uint Tag = (uint)Random.Shared.Next(1, int.MaxValue);
+    private static readonly uint ProbeTag = Tag ^ 0x80000000u;
 
     private static Native.Input Key(ushort key, ushort scan, uint flags, uint tag) => new()
     {
         Type = 1, Data = new Native.InputUnion { Keyboard = new Native.KeyboardInput { Key = key, Scan = scan, Flags = flags, Extra = tag } }
     };
 
-    // Spare arrow presses for characters that reach a field after its caret was read, where Ctrl+Home and Ctrl+End are consumed.
-    private const int SpareArrowPresses = 4;
-
-    internal static Native.Input[]? Build(string word, string replacement, bool selected,
-        (string Before, string After)? field = null, string suffix = "")
+    internal static Native.Input[]? Build(string word, string replacement, string? tail = null)
     {
         if (word.Length == 0 || replacement.Length == 0 || word == replacement) return null;
-        if (!selected && field is null) return null;
         foreach (var c in replacement) if (char.IsControl(c)) return null;
-
+        if (tail is { Length: > 0 })
+        {
+            // A mark typed ahead of the edit can join the last character being replaced.
+            var combined = word + tail;
+            var boundaries = StringInfo.ParseCombiningCharacters(combined);
+            var index = Array.BinarySearch(boundaries, word.Length);
+            if (index < 0)
+            {
+                var end = ~index < boundaries.Length ? boundaries[~index] : combined.Length;
+                replacement += combined[word.Length..end];
+                word = combined[..end];
+                tail = combined[end..];
+            }
+        }
         var input = new List<Native.Input>();
-        void Add(ushort key, ushort scan, uint flags) => input.Add(Key(key, scan, flags, Tag));
-        void Arrow(ushort key, ushort scan, int count)
+        void Arrows(ushort key, ushort scan, int count)
         {
-            for (var i = 0; i < count; i++) { Add(key, scan, 1); Add(key, scan, 1 | Native.KeyUp); }
+            for (var i = 0; i < count; i++)
+            {
+                input.Add(Key(key, scan, 1, Tag));
+                input.Add(Key(key, scan, 1 | Native.KeyUp, Tag));
+            }
         }
-        void FieldEdge(bool end, string distance)
+        if (tail is not null)
         {
-            // Ctrl+Home and Ctrl+End reach the field edge however many characters arrived after the caret was read.
-            // They only move the caret. Select All is avoided because editors such as ProseMirror keep their own Select
-            // All state and replace everything with the next typed text. Search fields can consume Home and End for
-            // their results, so arrow presses follow: one per caret stop plus spares. Ctrl+Arrow word jumps depend on
-            // each editor's Thai word breaking and can stop short.
-            Add(0xa2, 0x1d, 0);
-            Arrow(end ? (ushort)0x23 : (ushort)0x24, end ? (ushort)0x4f : (ushort)0x47, 1);
-            Add(0xa2, 0x1d, Native.KeyUp);
-            Arrow(end ? (ushort)0x27 : (ushort)0x25, end ? (ushort)0x4d : (ushort)0x4b, CaretStops(distance) + SpareArrowPresses);
-        }
-        if (!selected && field is { } edges)
-        {
-            // Chromium can report the old caret while a character ahead of our batch is still reaching the renderer.
-            FieldEdge(false, edges.Before + word + suffix);
-            Arrow(0x27, 0x4d, CaretStops(edges.Before));
-            Add(0xa0, 0x2a, 0);
-            Arrow(0x27, 0x4d, CaretStops(word));
-            Add(0xa0, 0x2a, Native.KeyUp);
+            // Collapse the measured selection at the real caret, including any early keystrokes.
+            Arrows(0x27, 0x4d, 1);
+            Arrows(0x25, 0x4b, CaretStops(word + tail));
+            input.Add(Key(0xa0, 0x2a, 0, Tag));
+            Arrows(0x27, 0x4d, CaretStops(word));
+            input.Add(Key(0xa0, 0x2a, Native.KeyUp, Tag));
         }
         foreach (var c in replacement)
         {
-            Add(0, c, Native.Unicode);
-            Add(0, c, Native.Unicode | Native.KeyUp);
+            input.Add(Key(0, c, Native.Unicode, Tag));
+            input.Add(Key(0, c, Native.Unicode | Native.KeyUp, Tag));
         }
-        if (!selected && field is { } end)
-        {
-            FieldEdge(true, suffix + end.After);
-            Arrow(0x25, 0x4b, CaretStops(end.After));
-        }
+        if (tail is not null) Arrows(0x27, 0x4d, CaretStops(tail));
         return input.ToArray();
     }
+
+    internal static bool IsEditTag(nuint extra) => extra == Tag || extra == ProbeTag;
 
     private static int CaretStops(string text) => StringInfo.ParseCombiningCharacters(text).Length;
 
@@ -80,13 +78,17 @@ internal static class EditBatch
     }
 
     // The queue lives only between the first accepted edit event and the last replayed key in the same field.
-    internal static bool Send(Native.Input[] input, Func<bool> validate, nint foreground, nint focus, nint sourceLayout, nint destinationLayout,
-        Func<bool>? nativeEdit = null)
+    internal static bool Send(Func<Native.Input[]?> build, Func<bool> validate, nint foreground, nint focus, nint sourceLayout, nint destinationLayout,
+        Func<bool>? nativeEdit = null, Func<bool>? hasProbeSelection = null)
     {
+        var measureCaret = hasProbeSelection is not null;
         using var ready = new ManualResetEventSlim();
         using var listening = new ManualResetEventSlim();
         using var complete = new ManualResetEventSlim();
-        var probeTag = Tag ^ 0x80000000u;
+        Native.Input[] input = [];
+        var probe = measureCaret ? new[] { Key(0xa0, 0x2a, 0, ProbeTag), Key(0x25, 0x4b, 1, ProbeTag),
+            Key(0x25, 0x4b, 1 | Native.KeyUp, ProbeTag), Key(0xa0, 0x2a, Native.KeyUp, ProbeTag) } : NativeMarker(ProbeTag);
+        int probed = 0;
         var replayTag = Tag ^ 0x40000000u;
         const uint flush = 0x8008;
         var queued = new List<Native.Input>();
@@ -94,6 +96,7 @@ internal static class EditBatch
         uint threadId = 0;
         bool installed = false, changed = false, accepted = false;
         bool holding = false;
+        bool collapseProbe = false;
         int received = 0, replaying = 0;
         void EndOrReplay()
         {
@@ -119,7 +122,12 @@ internal static class EditBatch
             if (code >= 0)
             {
                 var extra = (nuint)Marshal.ReadIntPtr(data, 16);
-                if (extra == probeTag) { listening.Set(); return 1; }
+                if (extra == ProbeTag)
+                {
+                    if (probed++ == 0) holding = measureCaret && !changed && Native.HasFocus(foreground, focus, sourceLayout) && !Native.ModifiersDown();
+                    if (probed == probe.Length) listening.Set();
+                    return holding ? Native.CallNextHookEx(0, code, message, data) : 1;
+                }
                 if (extra == replayTag)
                 {
                     if (replaying > 0 && --replaying == 0) EndOrReplay();
@@ -135,9 +143,13 @@ internal static class EditBatch
                             var posted = Native.PostMessage(focus, 0x50, 0, destinationLayout);
                             if (nativeEdit is null && !posted) accepted = false;
                         }
-                        holding = accepted && nativeEdit is null;
+                        holding = (accepted || holding) && nativeEdit is null;
                     }
-                    if (++received == input.Length) EndOrReplay();
+                    if (++received == input.Length)
+                    {
+                        if (measureCaret && !accepted) complete.Set();
+                        else EndOrReplay();
+                    }
                     if (!accepted || nativeEdit is not null) return 1;
                 }
                 else if (holding && Native.HasFocus(foreground, focus, 0))
@@ -172,7 +184,12 @@ internal static class EditBatch
             {
                 if (mouseHook != 0) Native.UnhookWindowsHookEx(mouseHook);
                 if (keyboardHook != 0) Native.UnhookWindowsHookEx(keyboardHook);
-                if (accepted && received > 0 && received < input.Length)
+                if (measureCaret && holding && probed > 0 && !accepted)
+                {
+                    var cleanup = EndPartial(probe.AsSpan(0, probed), collapseProbe && !changed && Native.HasFocus(foreground, focus, sourceLayout));
+                    if (cleanup.Length != 0) Native.SendInput((uint)cleanup.Length, cleanup, Marshal.SizeOf<Native.Input>());
+                }
+                else if (accepted && received > 0 && received < input.Length)
                 {
                     var cleanup = EndPartial(input.AsSpan(0, received), Native.HasFocus(foreground, focus, 0));
                     if (cleanup.Length != 0) Native.SendInput((uint)cleanup.Length, cleanup, Marshal.SizeOf<Native.Input>());
@@ -186,8 +203,10 @@ internal static class EditBatch
         try
         {
             if (!installed || !validate() || Native.ModifiersDown()) return false;
-            // A successful hook registration does not guarantee delivery. Test it with a harmless key-up first.
-            if (nativeEdit is null && (Native.SendInput(1, NativeMarker(probeTag), Marshal.SizeOf<Native.Input>()) != 1 || !listening.Wait(500))) return false;
+            if (nativeEdit is null && (Native.SendInput((uint)probe.Length, probe, Marshal.SizeOf<Native.Input>()) != probe.Length ||
+                !listening.Wait(500) || measureCaret && !holding)) return false;
+            input = build() ?? [];
+            if (input.Length == 0) return false;
             var count = (int)Native.SendInput((uint)input.Length, input, Marshal.SizeOf<Native.Input>());
             while (count > 0 && count < input.Length && Native.HasFocus(foreground, focus, 0))
             {
@@ -201,10 +220,17 @@ internal static class EditBatch
         }
         finally
         {
-            if (installed) Native.PostThreadMessage(threadId, 0x12, 0, 0);
-            observer.Join();
-            GC.KeepAlive(keys);
-            GC.KeepAlive(mouse);
+            try
+            {
+                if (holding && !accepted && !changed && hasProbeSelection is not null) collapseProbe = hasProbeSelection();
+            }
+            finally
+            {
+                if (installed) Native.PostThreadMessage(threadId, 0x12, 0, 0);
+                observer.Join();
+                GC.KeepAlive(keys);
+                GC.KeepAlive(mouse);
+            }
         }
     }
 
@@ -232,22 +258,23 @@ internal static class EditBatch
 
     internal static Native.Input[] EndPartial(ReadOnlySpan<Native.Input> sent, bool sameField)
     {
-        bool shift = false, control = false, selecting = false;
-        ushort edgeKey = 0;
+        bool shift = false, selecting = false;
+        ushort arrow = 0;
         foreach (var item in sent)
         {
             var key = item.Data.Keyboard;
             var down = (key.Flags & Native.KeyUp) == 0;
             if (key.Key == 0xa0) shift = down;
-            if (key.Key == 0xa2) control = down;
-            if (key.Key is 0x23 or 0x24) edgeKey = down ? key.Key : (ushort)0;
-            if (down && key.Key is 0x25 or 0x27) selecting = shift;
+            if (key.Key is 0x25 or 0x27)
+            {
+                arrow = down ? key.Key : (ushort)0;
+                if (down) selecting = shift;
+            }
             if (down && (key.Flags & Native.Unicode) != 0) selecting = false;
         }
         var cleanup = new List<Native.Input>();
-        if (edgeKey != 0) cleanup.Add(Key(edgeKey, edgeKey == 0x23 ? (ushort)0x4f : (ushort)0x47, 1 | Native.KeyUp, Tag));
+        if (arrow != 0) cleanup.Add(Key(arrow, arrow == 0x25 ? (ushort)0x4b : (ushort)0x4d, 1 | Native.KeyUp, Tag));
         if (shift) cleanup.Add(Key(0xa0, 0x2a, Native.KeyUp, Tag));
-        if (control) cleanup.Add(Key(0xa2, 0x1d, Native.KeyUp, Tag));
         if (selecting && sameField)
         {
             cleanup.Add(Key(0x27, 0x4d, 1, Tag));

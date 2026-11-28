@@ -18,6 +18,8 @@ internal sealed class ForegroundEditor
     private readonly TextPatternRange documentEnd;
     private readonly bool hasLeftBoundary;
     private readonly string? fieldValue;
+    private readonly string? placeholderValue;
+    internal bool HasFocusedPlaceholder(nint typingLayout) => placeholderValue is not null && IsFocused(typingLayout);
     internal nint Foreground { get; }
     internal nint Focus { get; }
     internal nint Layout { get; }
@@ -26,11 +28,12 @@ internal sealed class ForegroundEditor
 
     private ForegroundEditor(AutomationElement element, TextPattern pattern, TextPatternRange selection,
         TextPatternRange contextRange, TextPatternRange followingRange, string followingText,
-        nint foreground, nint focus, nint layout, string context, string selectedText, string? fieldValue = null)
+        nint foreground, nint focus, nint layout, string context, string selectedText, string? fieldValue = null, string? placeholderValue = null)
     {
         this.element = element; this.pattern = pattern; this.selection = selection; this.contextRange = contextRange;
         this.followingRange = followingRange; this.followingText = followingText;
         this.fieldValue = fieldValue;
+        this.placeholderValue = placeholderValue;
         Foreground = foreground; Focus = focus; Layout = layout; Context = context; SelectedText = selectedText;
         documentEnd = pattern.DocumentRange.Clone();
         documentEnd.MoveEndpointByRange(TextPatternRangeEndpoint.Start, documentEnd, TextPatternRangeEndpoint.End);
@@ -48,7 +51,7 @@ internal sealed class ForegroundEditor
                 (char.IsAsciiLetter(left[^1]) && IsThai(context[0]))))));
     }
 
-    internal static ForegroundEditor? Capture(bool selected)
+    internal static ForegroundEditor? Capture(bool selected, bool baseline = false)
     {
         var foreground = Native.GetForegroundWindow();
         if (foreground == 0) return null;
@@ -60,7 +63,7 @@ internal sealed class ForegroundEditor
         var element = AutomationElement.FocusedElement;
         if (element is null || !IsElementInForeground(element, foreground) || element.Current.IsPassword ||
             !element.Current.IsEnabled || !element.Current.HasKeyboardFocus) return null;
-        var result = ReadSelection(element, selected, foreground, info.Focus, layout);
+        var result = ReadSelection(element, selected, foreground, info.Focus, layout, baseline);
         return result is not null && result.IsCurrent() ? result : null;
     }
 
@@ -79,7 +82,7 @@ internal sealed class ForegroundEditor
         return false;
     }
 
-    internal static ForegroundEditor? ReadSelection(AutomationElement element, bool selected, nint foreground = 0, nint focus = 0, nint layout = 0)
+    internal static ForegroundEditor? ReadSelection(AutomationElement element, bool selected, nint foreground = 0, nint focus = 0, nint layout = 0, bool baseline = false)
     {
         if (element.Current.IsPassword || !element.Current.IsEnabled) return null;
         if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var rawPattern)) return null;
@@ -96,6 +99,7 @@ internal sealed class ForegroundEditor
         var selectedText = range.GetText(4097);
         if (selectedText.Length > 4096) return null;
         TextPatternRange? fieldRange = null;
+        string? placeholder = null;
         if (valuePattern is not null && element.Current.FrameworkId == "Chrome")
         {
             // Chromium character ranges can walk out of a textbox into the surrounding webpage.
@@ -115,10 +119,13 @@ internal sealed class ForegroundEditor
                 right.MoveEndpointByRange(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End);
                 var before = left.GetText(value.Length + 1);
                 var after = right.GetText(value.Length + 1);
+                // An empty rich editor can expose its CSS placeholder on either side of the caret.
+                if (baseline && empty && value.Length > 0 && before.Length == 0 && TreeWalker.RawViewWalker.GetFirstChild(element) is not null)
+                    placeholder = value;
                 if (value == before + selectedText + after)
                 {
-                    if (empty && after.Length != 0 && !char.IsWhiteSpace(after[0])) return null;
-                    return new ForegroundEditor(element, pattern, range.Clone(), left, right, after, foreground, focus, layout, before, selectedText, value);
+                    if (placeholder is null && empty && after.Length != 0 && !char.IsWhiteSpace(after[0])) return null;
+                    return new ForegroundEditor(element, pattern, range.Clone(), left, right, after, foreground, focus, layout, before, selectedText, value, placeholder);
                 }
             }
             fieldRange = pattern.DocumentRange;
@@ -131,7 +138,7 @@ internal sealed class ForegroundEditor
             following.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1);
             if (fieldRange is not null && following.CompareEndpoints(TextPatternRangeEndpoint.End, fieldRange, TextPatternRangeEndpoint.End) > 0)
                 following.MoveEndpointByRange(TextPatternRangeEndpoint.End, fieldRange, TextPatternRangeEndpoint.End);
-            if (following.GetText(8).Any(character => !char.IsWhiteSpace(character))) return null;
+            if (placeholder is null && following.GetText(8).Any(character => !char.IsWhiteSpace(character))) return null;
         }
         var contextRange = range.Clone();
         contextRange.MoveEndpointByRange(TextPatternRangeEndpoint.End, range, TextPatternRangeEndpoint.Start);
@@ -148,7 +155,7 @@ internal sealed class ForegroundEditor
         var followingText = followingRange.GetText(129);
         if (followingText.Length > 128) return null;
         return new ForegroundEditor(element, pattern, range.Clone(), contextRange, followingRange, followingText,
-            foreground, focus, layout, context, selectedText);
+            foreground, focus, layout, context, selectedText, placeholderValue: placeholder);
     }
 
     internal bool IsCurrent()
@@ -165,12 +172,12 @@ internal sealed class ForegroundEditor
     internal bool HasWordStart(int start) => start > 0 || hasLeftBoundary;
     private static bool IsThai(char character) => character is >= '\u0e00' and <= '\u0e7f';
 
-    private bool IsFocused()
+    private bool IsFocused(nint? typingLayout = null)
     {
         if (Native.GetForegroundWindow() != Foreground) return false;
         var thread = Native.GetWindowThreadProcessId(Foreground, out _);
         var info = new Native.GuiThreadInfo { Size = (uint)Marshal.SizeOf<Native.GuiThreadInfo>() };
-        if (!Native.GetGUIThreadInfo(thread, ref info) || info.Focus != Focus || Native.IsProtectedEdit(Focus) || Native.GetKeyboardLayout(Native.GetWindowThreadProcessId(Focus, out _)) != Layout ||
+        if (!Native.GetGUIThreadInfo(thread, ref info) || info.Focus != Focus || Native.IsProtectedEdit(Focus) || Native.GetKeyboardLayout(Native.GetWindowThreadProcessId(Focus, out _)) != (typingLayout ?? Layout) ||
             !element.Current.HasKeyboardFocus || element.Current.IsPassword || !element.Current.IsEnabled) return false;
         return selection.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is false &&
             (!element.TryGetCurrentPattern(ValuePattern.Pattern, out var rawValue) || !((ValuePattern)rawValue).Current.IsReadOnly);
@@ -211,13 +218,11 @@ internal sealed class ForegroundEditor
         return growth.GetText(257).Length == inserted.Length;
     }
 
-    // A field that now holds only the typed keys needs no match with this snapshot's text. Empty editors such as
-    // ChatGPT's message box report a CSS placeholder as their text, so that snapshot never matches the first typed word.
-    // The field must still differ from the snapshot: one that rejected every key, such as a full field, keeps its text.
-    internal bool IsReplacedByTypedText(ForegroundEditor after, bool boundary, int maximumKeys) =>
-        after.fieldValue is not null && after.fieldValue != fieldValue && after.SelectedText.Length == 0 &&
-        after.followingText.All(c => c == '\n') && after.fieldValue == after.Context + after.followingText &&
-        IsTypedAppend(after.Context, boundary, maximumKeys);
+    internal bool IsReplacedByTypedText(ForegroundEditor after, string? typed) =>
+        placeholderValue is not null && typed is { Length: > 0 } && Foreground == after.Foreground && Focus == after.Focus &&
+        Automation.Compare(element, after.element) && after.SelectedText.Length == 0 && after.fieldValue is not null &&
+        after.fieldValue != placeholderValue && after.followingText.All(c => c == '\n') &&
+        after.fieldValue == after.Context + after.followingText && after.Context.Replace("\r\n", "\n", StringComparison.Ordinal) == typed;
 
     private static bool IsTypedAppend(string inserted, bool boundary, int maximumKeys) =>
         inserted.Length is > 0 and <= 256 && inserted.Replace("\r\n", "\n", StringComparison.Ordinal).Length <= maximumKeys &&
@@ -247,11 +252,49 @@ internal sealed class ForegroundEditor
         if (nativeControl && (native is null || !native.Matches(source, selected))) return false;
         if (!nativeControl && !selected && target.GetAttributeValue(TextPattern.TextFlowDirectionsAttribute) is FlowDirections direction &&
             direction != FlowDirections.Default) return false;
-        var keys = native is not null ? EditBatch.NativeMarker() :
-            EditBatch.Build(expected, replacement, selected, selected ? null : FieldEdges(start, source, target), suffix);
+        var measureCaret = !nativeControl && !selected;
+        var edges = measureCaret ? FieldEdges(start, source, target) : null;
+        if (measureCaret && edges is null) return false;
+        Native.Input[]? Build()
+        {
+            if (native is not null) return EditBatch.NativeMarker();
+            if (edges is null) return EditBatch.Build(expected, replacement);
+            var tail = ReadMeasuredTail(edges.Value, expected, suffix);
+            return tail is null ? null : EditBatch.Build(expected, replacement, tail);
+        }
         bool Validate() => IsCurrent() && (native is null || NativeEdit.Read(Focus) == native) && inputUnchanged();
-        return keys is not null && inputUnchanged() && EditBatch.Send(keys, Validate, Foreground, Focus, Layout, destination,
-            native is null ? null : () => native.Commit(source, replacement + suffix, selected));
+        return inputUnchanged() && EditBatch.Send(Build, Validate, Foreground, Focus, Layout, destination,
+            native is null ? null : () => native.Commit(source, replacement + suffix, selected), measureCaret ? HasSelection : null);
+    }
+
+    private bool HasSelection()
+    {
+        if (!IsFocused()) return false;
+        var ranges = pattern.GetSelection();
+        return ranges.Length == 1 && ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start, ranges[0], TextPatternRangeEndpoint.End) != 0;
+    }
+
+    private string? ReadMeasuredTail((string Before, string After) edges, string expected, string suffix)
+    {
+        // Shift+Left is ordered after earlier keyboard input, even when the renderer was busy.
+        var prefix = edges.Before + expected;
+        var knownText = prefix + suffix;
+        var until = Environment.TickCount64 + 2200;
+        do
+        {
+            if (!IsFocused()) return null;
+            var probe = ReadSelection(element, true, Foreground, Focus, Layout);
+            if (probe is not null && probe.SelectedText.Length > 0 &&
+                probe.FieldEdges(probe.Context.Length, probe.SelectedText, probe.selection) is { } now)
+            {
+                var beforeCaret = now.Before + probe.SelectedText;
+                if (now.After != edges.After || !beforeCaret.StartsWith(knownText, StringComparison.Ordinal) ||
+                    System.Globalization.StringInfo.ParseCombiningCharacters(probe.SelectedText).Length != 1 || !probe.IsCurrent()) return null;
+                return beforeCaret[prefix.Length..];
+            }
+            System.Threading.Thread.Sleep(15);
+        } while (Environment.TickCount64 < until);
+        return null;
     }
 
     private (string Before, string After)? FieldEdges(int start, string source, TextPatternRange target)

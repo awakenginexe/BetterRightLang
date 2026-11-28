@@ -16,6 +16,7 @@ internal static class Program
     static uint processId;
     static AutomationElement? editor;
     static bool initialCaps, capsKnown, ownedWindow, overlapCase, earlyOverlap, burstOverlap, proseMirror, closeWindow = true, cleanupInput = true;
+    static bool quickSearchEarly, restoredField;
     // A real ProseMirror editor, pinned on unpkg. Like ChatGPT's message box, it keeps its own Select All state
     // and shows a CSS placeholder while empty.
     const string ProseMirrorPage = "<style>.ProseMirror{white-space:pre-wrap;word-wrap:break-word}" +
@@ -49,6 +50,7 @@ internal static class Program
         {
             Console.WriteLine("Opt-in real foreground input; leave keyboard/mouse alone during run.\n" +
                 "dotnet run --project tests/Live -c Release -- --run --target edge|chrome|brave-local|brave-google|notepad|practice --app PATH [--case all|auto|manual|quick-search|full-field|caps|whitelist|overlap|overlap-early|overlap-burst|overlap-auto] [--editor textarea|prosemirror]\n" +
+                "Additional Edge/Chrome/Brave local cases: --case quick-search-early or --case restored-field.\n" +
                 "--app starts that published executable with --tray if absent; an existing process must match its exact path.\n" +
                 "--expect-app PATH requires that exact executable already running. --self-check does not open apps or send input.");
             return 0;
@@ -63,9 +65,11 @@ internal static class Program
         string Option(string name, string fallback = "") => Array.IndexOf(args, name) is var index && index >= 0 && index + 1 < args.Length ? args[index + 1] : fallback;
         kind = Option("--target", "edge");
         var cases = Option("--case", "all");
+        quickSearchEarly = cases == "quick-search-early";
+        restoredField = cases == "restored-field";
         var quickSearch = cases == "quick-search";
-        var fullField = cases == "full-field";
-        earlyOverlap = cases == "overlap-early";
+        var fullField = cases == "full-field" || restoredField;
+        earlyOverlap = cases == "overlap-early" || quickSearchEarly;
         burstOverlap = cases == "overlap-burst";
         overlapCase = cases is "overlap" or "overlap-auto" || earlyOverlap || burstOverlap;
         var editorKind = Option("--editor", "textarea");
@@ -75,10 +79,10 @@ internal static class Program
         {
             Require(kind is "edge" or "chrome" or "brave-local" or "brave-google" or "notepad" or "practice", "unknown --target");
             Require(cases is "all" or "auto" or "manual" or "caps" or "whitelist" || quickSearch || fullField || overlapCase, "unknown --case");
-            Require(!quickSearch && !fullField || kind is "edge" or "chrome" or "brave-local", "quick-search and full-field require a local Chromium field");
+            Require(!quickSearch && !quickSearchEarly && !fullField || kind is "edge" or "chrome" or "brave-local", "search and full-field fixtures require a local Chromium field");
             Require(!overlapCase || kind is "edge" or "chrome" or "brave-local" or "brave-google", "overlap requires an isolated Chromium editor");
             Require(editorKind is "textarea" or "prosemirror", "unknown --editor");
-            Require(!proseMirror || kind is "edge" or "chrome" or "brave-local" && !quickSearch && !fullField && (!overlapCase || earlyOverlap),
+            Require(!proseMirror || kind is "edge" or "chrome" or "brave-local" && !quickSearch && !quickSearchEarly && !fullField && (!overlapCase || earlyOverlap),
                 "prosemirror requires a local Chromium target and a non-search, non-full-field case; of the overlap cases, only overlap-early");
             var app = Path.GetFullPath(Option("--expect-app", Option("--app")));
             publishedApp = app;
@@ -146,6 +150,13 @@ internal static class Program
             SetCaps(false);
             if (cases is "all" or "auto")
             {
+                if (proseMirror) Run("Auto corrects the first word before any edit", () =>
+                {
+                    EnsureMode("Auto"); SetLayout(new nint(0x04090409)); Thread.Sleep(400);
+                    Require(Value() == "", "fresh editor is empty");
+                    Type(Raw, 0);
+                    Wait(() => Value() == Thai && (uint)(long)Layout() == 0x041e041e, "first word and Thai keyboard", 5000);
+                });
                 // Notepad can drop zero-delay SendInput bursts after prior edits even with the tray app closed.
                 Run("Auto fast", () => Auto(0));
                 Run("Auto paced", () => Auto(170));
@@ -273,12 +284,15 @@ internal static class Program
             executable = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) }
                 .Select(root => Path.Combine(root, relative)).FirstOrDefault(File.Exists) ?? throw new InvalidOperationException("installed browser not found");
             var html = Path.Combine(directory, "editor.html");
-            var field = quickSearch ? "<input id='owned' autofocus>" : fullField ? "<input id='owned' autofocus maxlength='6' value='l;ylfu'>" :
+            var field = quickSearch || quickSearchEarly ? "<input id='owned' autofocus>" :
+                restoredField ? "<input id='owned' autofocus maxlength='6' value='abcdef'>" : fullField ? "<input id='owned' autofocus maxlength='6' value='l;ylfu'>" :
                 "<textarea id='owned' autofocus rows='12' cols='70'></textarea>";
             var script =
                 "const e=document.getElementById('owned');let held='',caps=0,capsState='';function report(){document.title='" + tag + "|'+(document.hasFocus()&&document.activeElement===e?'focus':'blur')+'|'+encodeURIComponent(e.value)+'|'+e.selectionStart+'|'+e.selectionEnd+'|caps-'+caps+'-'+capsState+(held?'|held-'+held:'');}" +
                 "e.addEventListener('keydown',k=>{if(k.key==='Control'){caps++;capsState=k.getModifierState('CapsLock')?'on':'off';report();}});" +
-                (quickSearch ? "e.addEventListener('keydown',k=>{if(['Home','End','ArrowUp','ArrowDown'].includes(k.key))k.preventDefault();});" : "") +
+                (quickSearch || quickSearchEarly ? "e.addEventListener('keydown',k=>{if(['Home','End','ArrowUp','ArrowDown'].includes(k.key))k.preventDefault();});" : "") +
+                (restoredField ? "let rejected=0;e.addEventListener('keydown',k=>{if(k.code==='KeyX'&&++rejected===6)" +
+                    "setTimeout(()=>{e.value='l;ylfu';e.setSelectionRange(6,6);report();},5);});" : "") +
                 "function stall(event){held=event;report();document.title+='|hold-'+event;const until=performance.now()+1500;while(performance.now()<until){}}" +
                 "function hold(event){if(" + (overlapCase && !earlyOverlap ? "true" : "false") + "&&!held&&e.selectionStart===7&&((e.value==='prefix l;ylfurujg0wf suffix'&&e.selectionEnd===20)||(e.value==='prefix l;ylfu suffix'&&e.selectionEnd===13)))stall(event);}" +
                 (earlyOverlap ? "e.addEventListener('keydown',k=>{if(!held&&k.code==='KeyX'&&e.selectionStart===20&&e.selectionEnd===20&&e.value==='prefix l;ylfurujg0wf suffix')stall('keydown');});" : "") +
@@ -355,11 +369,12 @@ internal static class Program
     static void FullField()
     {
         // The field is full, so it rejects every key. Six fast keys match the length of the text it already holds.
-        Wait(() => Value() == "l;ylfu", "full field holds l;ylfu");
+        Wait(() => Value() == (restoredField ? "abcdef" : "l;ylfu"), "full field holds its initial value");
         EnsureMode("Auto"); SetLayout(new nint(0x04090409));
         Key(0x23); Thread.Sleep(400);
         Type("xxxxxx", 0);
         Thread.Sleep(1500);
+        if (restoredField) Console.WriteLine("Page restored l;ylfu; final field value=" + Value());
         Require(Value() == "l;ylfu" && (uint)(long)Layout() == 0x04090409, "a field that rejected every key keeps its text and keyboard");
     }
 
@@ -399,8 +414,15 @@ internal static class Program
         var converted = earlyOverlap ? "ปปปปปปปป" : burstOverlap ? "ไทย" : "ป";
         Type("prefix " + Raw + " suffix", 20);
         Wait(() => Value() == "prefix " + Raw + " suffix", "overlap source text");
-        Key(0x24);
-        for (int i = 0; i < 7 + Raw.Length; i++) Key(0x27);
+        if (quickSearchEarly)
+        {
+            for (int i = 0; i < " suffix".Length; i++) Key(0x25);
+        }
+        else
+        {
+            Key(0x24);
+            for (int i = 0; i < 7 + Raw.Length; i++) Key(0x27);
+        }
         Thread.Sleep(300);
         string held;
         if (earlyOverlap)

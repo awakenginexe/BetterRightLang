@@ -84,9 +84,12 @@ public sealed class DesktopInput : IDisposable
         private readonly Native.WinEventCallback focusChanged;
         private Pending? pending;
         private ForegroundEditor? typingBaseline;
+        private MarkedWord? markedWord;
         private int remainingBaselineAttempts;
         private CorrectionMode mode;
-        private sealed record Pending(nint Foreground, nint Focus, nint Layout, long Time, int Action, bool Boundary, ForegroundEditor? Snapshot, int KeyCount = 1);
+        private sealed record Pending(nint Foreground, nint Focus, nint Layout, long Time, int Action, bool Boundary,
+            ForegroundEditor? Snapshot, int KeyCount = 1, string? Typed = null, MarkedWord? Marked = null);
+        private sealed record MarkedWord(ForegroundEditor Start, string Typed);
 
         internal InputWindow(DesktopInput owner)
         {
@@ -134,10 +137,11 @@ public sealed class DesktopInput : IDisposable
                             Native.KillTimer(Handle, 3);
                             if (pending is null && mode == CorrectionMode.Auto)
                             {
-                                typingBaseline = ForegroundEditor.Capture(false);
+                                typingBaseline = ForegroundEditor.Capture(false, baseline: true);
                                 if (typingBaseline is null && --remainingBaselineAttempts > 0) Native.SetTimer(Handle, 3, 60, 0);
                             }
                         }
+                        else if (message.WParam == 4) { markedWord = null; Native.KillTimer(Handle, 4); }
                         break;
                     case 0x10: Dispose(); Application.ExitThread(); return;
                 }
@@ -163,6 +167,7 @@ public sealed class DesktopInput : IDisposable
 
         private void Refresh()
         {
+            markedWord = null;
             mode = owner.getMode();
             owner.StatusError = null;
             pending = null;
@@ -212,7 +217,7 @@ public sealed class DesktopInput : IDisposable
             capsShortcuts.SetBindings(toggleHotkey, selectionHotkey, local);
             if (mode == CorrectionMode.Auto)
             {
-                typingBaseline = ForegroundEditor.Capture(false);
+                typingBaseline = ForegroundEditor.Capture(false, baseline: true);
                 if (eligible && typingBaseline is null) ScheduleBaseline();
             }
         }
@@ -269,7 +274,7 @@ public sealed class DesktopInput : IDisposable
             if (!rawInput) return;
             var size = (uint)Marshal.SizeOf<Native.RawKeyboard>();
             if (Native.GetRawInputData(handle, 0x10000003, out var input, ref size, (uint)(IntPtr.Size == 8 ? 24 : 16)) == uint.MaxValue ||
-                input.Type != 1 || (input.Flags & 1) != 0 || input.VKey == 0xe7 || input.Extra == EditBatch.Tag) return;
+                input.Type != 1 || (input.Flags & 1) != 0 || input.VKey == 0xe7 || EditBatch.IsEditTag(input.Extra)) return;
             ObserveKey(input.VKey);
         }
 
@@ -279,6 +284,7 @@ public sealed class DesktopInput : IDisposable
             var boundary = key is 0x20 or 0x0d or 0x09;
             if (!(boundary || key is >= 0x30 and <= 0x5a or >= 0x60 and <= 0x6f or >= 0xba and <= 0xe2))
             {
+                markedWord = null;
                 pending = null;
                 typingBaseline = null;
                 Native.KillTimer(Handle, 1);
@@ -294,14 +300,46 @@ public sealed class DesktopInput : IDisposable
             if (!Native.GetGUIThreadInfo(thread, ref info) || info.Focus == 0) return;
             var layout = Native.GetKeyboardLayout(Native.GetWindowThreadProcessId(info.Focus, out _));
             if (!Native.IsSupportedLayout(layout)) return;
+            var nativeWord = boundary ? markedWord : ObserveNativeWord(key, foreground, info.Focus, layout);
+            markedWord = boundary ? null : nativeWord;
             if (pending is { Action: 0 } batch && batch.Foreground == foreground && batch.Focus == info.Focus && batch.Layout == layout && batch.KeyCount < 128)
                 pending = batch with { Time = Environment.TickCount64, Boundary = boundary, KeyCount = batch.KeyCount + 1 };
-            else pending = new Pending(foreground, info.Focus, layout, Environment.TickCount64, 0, boundary, typingBaseline);
+            else pending = new Pending(foreground, info.Focus, layout, Environment.TickCount64, 0, boundary, typingBaseline,
+                Typed: typingBaseline is { } prior && prior.Foreground == foreground && prior.Focus == info.Focus ? "" : null);
+            var typed = pending.Typed is { } text && pending.Snapshot?.HasFocusedPlaceholder(layout) == true &&
+                Native.TypedCharacter(key, layout) is char c ? text + c : null;
+            pending = pending with { Marked = nativeWord, Typed = typed };
             Native.SetTimer(Handle, 1, 45, 0);
+        }
+
+        private static bool IsThaiMark(char c) => c is '\u0e31' or >= '\u0e33' and <= '\u0e3a' or >= '\u0e47' and <= '\u0e4e';
+
+        private MarkedWord? ObserveNativeWord(int key, nint foreground, nint focus, nint layout)
+        {
+            var prior = markedWord;
+            if ((uint)(long)layout != 0x041e041e) return null;
+            var start = prior?.Start ?? typingBaseline;
+            if (start is null || start.Foreground != foreground || start.Focus != focus || start.Layout != layout ||
+                start.Context.Length > 0 && !char.IsWhiteSpace(start.Context[^1]) ||
+                !Native.IsNativeEdit(focus) || Native.IsProtectedEdit(focus) || prior?.Typed.Length >= 128) return null;
+            if (Native.TypedCharacter(key, layout) is not char c || prior is null && !IsThaiMark(c)) return null;
+            Native.SetTimer(Handle, 4, 2000, 0);
+            return new MarkedWord(start, (prior?.Typed ?? "") + c);
+        }
+
+        private static string? WordWithRejectedMarks(MarkedWord? evidence, ForegroundEditor after, string word, string suffix, bool boundary)
+        {
+            if (evidence is null || evidence.Typed.Length <= word.Length ||
+                !evidence.Typed.EndsWith(word, StringComparison.Ordinal) || after.Context != evidence.Start.Context + word + suffix) return null;
+            foreach (var c in evidence.Typed.AsSpan(0, evidence.Typed.Length - word.Length))
+                if (!IsThaiMark(c)) return null;
+            // Native Thai input can reject leading marks. Only replace the suffix that really appeared at this caret.
+            return evidence.Start.IsAppendOf(after, boundary, evidence.Typed.Length) ? evidence.Typed : null;
         }
 
         private void QueueManual(int action)
         {
+            markedWord = null;
             if (owner.getMode() == CorrectionMode.Paused) return;
             var snapshot = ForegroundEditor.Capture(action == 3);
             if (snapshot is null) return;
@@ -346,7 +384,7 @@ public sealed class DesktopInput : IDisposable
                 typingBaseline = after;
                 if (after is null) ScheduleBaseline();
                 if (snapshot is null || after is null || !snapshot.IsAppendOf(after, edit.Boundary, edit.KeyCount) &&
-                    !snapshot.IsReplacedByTypedText(after, edit.Boundary, edit.KeyCount)) return;
+                    !snapshot.IsReplacedByTypedText(after, edit.Typed)) return;
                 snapshot = after;
             }
             if (snapshot is null) return;
@@ -387,7 +425,10 @@ public sealed class DesktopInput : IDisposable
                     if (grown?.Start == span.Value.Start) span = grown;
                 }
                 original = span.Value.Text; start = span.Value.Start; length = span.Value.Length;
-                replacement = edit.Action == 2 ? owner.engine.Convert(original) : owner.engine.Suggest(span.Value, snapshot.Context, edit.Boundary) ?? original;
+                if (edit.Action == 2) replacement = owner.engine.Convert(original);
+                else if (WordWithRejectedMarks(edit.Marked, snapshot, original, snapshot.Context[(start + length)..], edit.Boundary) is { } typed)
+                    replacement = whitelist.Protects(original, edit.Boundary) ? original : owner.engine.Suggest(typed, edit.Boundary) ?? original;
+                else replacement = owner.engine.Suggest(span.Value, snapshot.Context, edit.Boundary) ?? original;
             }
             if (original == replacement) return;
             var destination = DestinationLayoutId(replacement);
@@ -406,6 +447,7 @@ public sealed class DesktopInput : IDisposable
             finally { if (suspendRaw) UpdateKeyboardObservation(); }
             if (replaced)
             {
+                markedWord = null;
                 owner.Corrected?.Invoke(original, replacement, edit.Action == 0);
                 if (layout == 0 && destination != 0) owner.StatusError = "Text corrected; its destination keyboard is unavailable. Add the US English or Thai Kedmanee keyboard in Windows language settings.";
                 typingBaseline = null;

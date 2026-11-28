@@ -92,7 +92,7 @@ internal sealed class CapsLockShortcuts : IDisposable
         }
         var local = localAutoWindow;
         if (local != 0 && message is 0x100 or 0x104 && key != 0xe7 &&
-            Native.GetForegroundWindow() == local && (nuint)Marshal.ReadIntPtr(data, 16) != EditBatch.Tag)
+            Native.GetForegroundWindow() == local && !EditBatch.IsEditTag((nuint)Marshal.ReadIntPtr(data, 16)))
             Native.PostMessage(target, Native.WmLocalKey, key, local);
         return Native.CallNextHookEx(0, code, message, data);
     }
