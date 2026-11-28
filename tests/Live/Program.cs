@@ -100,6 +100,8 @@ internal static class Program
             previousWindow = Native.GetForegroundWindow();
             Require(!ModifiersDown(), "release modifiers before running");
             CreateTarget(quickSearch, fullField);
+            // A fresh Edge profile briefly focuses its startup UI after the test window appears.
+            if (kind == "edge") Thread.Sleep(3000);
             Require(TakeFocus(window), "cannot activate owned editor");
             Wait(() => Native.GetForegroundWindow() == window, "owned editor foreground");
             if (kind == "brave-google")
