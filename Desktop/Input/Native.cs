@@ -92,6 +92,20 @@ internal static class Native
     [DllImport("user32.dll")] internal static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] internal static extern nint GetKeyboardLayout(uint thread);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] state);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(uint key, uint scan, byte[] state, [Out] char[] result, int capacity, uint flags, nint layout);
+
+    internal static char? TypedCharacter(int key, nint layout)
+    {
+        var state = new byte[256];
+        if (!GetKeyboardState(state)) return null;
+        state[0x10] = (byte)((GetAsyncKeyState(0x10) & 0x8000) != 0 ? 0x80 : 0);
+        var result = new char[4];
+        // Flag 4 translates without altering the foreground thread's dead-key state.
+        if (ToUnicodeEx((uint)key, 0, state, result, result.Length, 4, layout) != 1) return null;
+        return result[0] == '\r' ? '\n' : result[0];
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int GetClassName(nint window, StringBuilder text, int length);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] internal static extern int GetWindowLong(nint window, int index);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);

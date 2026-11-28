@@ -24,7 +24,7 @@ public sealed class WordWhitelist
         return new WordWhitelist(add ? sorted.Append(word) : sorted.Where(w => !Comparer.Equals(w, word)));
     }
 
-    internal bool Protects(string token, bool atBoundary)
+    public bool Protects(string token, bool atBoundary)
     {
         if (sorted.Length == 0) return false;
         var index = Array.BinarySearch(sorted, token, Comparer);

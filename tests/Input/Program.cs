@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -47,31 +48,34 @@ internal static class Program
             Check(DesktopInput.DestinationLayoutId("hello สวัสดี") == 0x041e041e, "mixed selection ends in Thai");
             Check(DesktopInput.DestinationLayoutId("สวัสดี hello!") == 0x04090409, "mixed selection ends in English");
             Check(DesktopInput.DestinationLayoutId("123 !? ") == 0, "neutral selection leaves layout unchanged");
-            var keys = EditBatch.Build("สวัสดีพี่เจได", "l;ylfurujg0wf", false, ("", " "))!;
+            var keys = EditBatch.Build("สวัสดีพี่เจได", "l;ylfurujg0wf", "")!;
             var presses = keys.Select(i => i.Data.Keyboard).Where(k => (k.Flags & Native.KeyUp) == 0).ToArray();
-            Check(keys.All(i => i.Data.Keyboard.Extra == EditBatch.Tag), "every event in the same batch can be vetoed");
-            Check(presses.Last().Key == 0x25, "caret restored before the trailing space");
+            Check(keys.All(i => i.Data.Keyboard.Extra == EditBatch.Tag), "every edit event can be vetoed");
             Check(presses.SkipWhile(k => k.Key != 0xa0).Skip(1).TakeWhile(k => k.Key == 0x27).Count() == 9, "select nine Thai caret stops");
             Check(new string(presses.Where(k => (k.Flags & Native.Unicode) != 0).Select(k => (char)k.Scan).ToArray()) == "l;ylfurujg0wf", "Unicode replacement stays in order");
-            Check(EditBatch.Build("a", "b", true)!.Length == 2, "existing user selection is replaced directly");
-            Check(EditBatch.Build("a", "b", false) is null, "current-word editing requires verified field edges");
-            var anchored = EditBatch.Build("abc", "ค", false, ("e\u0301 ", " z"))!.Select(i => i.Data.Keyboard)
-                .Where(k => (k.Flags & Native.KeyUp) == 0).Select(k => (int)k.Key).ToArray();
-            Check(anchored.SequenceEqual(new[] { 0xa2, 0x41, 0x25, 0x27, 0x27, 0xa0, 0x27, 0x27, 0x27, 0, 0xa2, 0x41, 0x27, 0x25, 0x25 }),
-                "Chromium locates both edges when the rendered caret advances and Home/End are reserved");
-            Check(EditBatch.Build("a", "\r", false, ("", "")) is null, "generic input never synthesizes Enter");
+            Check(EditBatch.Build("a", "b")!.Length == 2, "existing selection is replaced directly");
+            Check(presses.All(k => k.Key is 0 or 0x25 or 0x27 or 0xa0), "positioning requires only horizontal arrows and Shift");
+            foreach (var early in new[] { "", "x", "xxxx", "xxxxxxxx", new string('x', 40), "้", "้x", "e\u0301 " })
+            {
+                const string raw = "l;ylfurujg0wf", thai = "สวัสดีพี่เจได";
+                var correction = EditBatch.Build(raw, thai, early)!;
+                var prefix = "prefix " + raw + early;
+                var (text, caret) = ApplyToFieldModel(prefix + " suffix", prefix.Length, correction);
+                Check(text == "prefix " + thai + early + " suffix" && caret == ("prefix " + thai + early).Length,
+                    $"early text '{early}' is preserved before the caret");
+            }
+            Check(EditBatch.CaretStopAtOrBefore("สวัสดี ้ำสสน ", 7) == 6, "a word starting with a Thai mark begins at the space it joins");
+            Check(EditBatch.CaretStopAtOrBefore("hello world", 6) == 6 && EditBatch.CaretStopAtOrBefore("้ำสสน", 0) == 0,
+                "a plain word start is already a caret stop");
+            Check(EditBatch.Build("a", "\r", "") is null, "generic input never synthesizes Enter");
             Check(EditBatch.NativeMarker().Single().Data.Keyboard.Flags == (Native.Unicode | Native.KeyUp), "native edit uses a harmless key-up marker");
-            var firstSelection = Array.FindIndex(keys, k => k.Data.Keyboard.Key == 0x27);
-            var interrupted = keys.AsSpan(0, firstSelection + 1);
-            Check(EditBatch.EndPartial(interrupted, true).Select(k => k.Data.Keyboard.Key).SequenceEqual(new ushort[] { 0xa0, 0x27, 0x27 }),
-                "a partially submitted selection releases Shift and collapses at its end");
-            Check(EditBatch.EndPartial(interrupted, false).Single().Data.Keyboard.Flags == Native.KeyUp,
-                "interrupted input releases the modifier without moving another field's caret");
-            var selectAll = keys.AsSpan(0, Array.FindIndex(keys, k => k.Data.Keyboard.Key == 0x41) + 1);
-            Check(EditBatch.EndPartial(selectAll, true).Select(k => k.Data.Keyboard.Key).SequenceEqual(new ushort[] { 0x41, 0xa2, 0x27, 0x27 }),
-                "interrupted Select All releases its keys and collapses the selection in the same field");
-            Check(EditBatch.EndPartial(selectAll, false).All(k => k.Data.Keyboard.Flags == Native.KeyUp),
-                "interrupted Select All leaves another field's caret alone");
+            var shift = Array.FindIndex(keys, k => k.Data.Keyboard.Key == 0xa0);
+            var interrupted = keys.AsSpan(0, shift + 2);
+            var released = EditBatch.EndPartial(interrupted, false);
+            Check(released.Select(k => k.Data.Keyboard.Key).SequenceEqual(new ushort[] { 0x27, 0xa0 }) && released.All(k => (k.Data.Keyboard.Flags & Native.KeyUp) != 0),
+                "an interrupted selection releases its arrow and Shift without moving a different field's caret");
+            Check(EditBatch.EndPartial(interrupted, true).Select(k => k.Data.Keyboard.Key).SequenceEqual(new ushort[] { 0x27, 0xa0, 0x27, 0x27 }),
+                "an interrupted selection collapses in the same field");
             Lifecycle(engine);
             Console.WriteLine($"PASS {checks} native input checks.");
             return 0;
@@ -264,6 +268,38 @@ internal static class Program
         before = OffThread(() => ForegroundEditor.ReadSelection(AutomationElement.FromHandle(handle), false));
         Check(OffThread(() => before!.FindReplacementRange("สวัสดีพี่เจได ", false)?.GetText(100)) == "สวัสดีพี่เจได ", "Thai marks located by text rather than character-unit offsets");
         Check(OffThread(() => before!.FindReplacementRange("prefix", false)) is null, "replacement must end at verified caret");
+    }
+
+    // The probe has selected the text element immediately to the left of the caret.
+    private static (string Text, int Caret) ApplyToFieldModel(string text, int caret, Native.Input[] batch)
+    {
+        var anchor = caret;
+        bool shift = false;
+        int Step(int from, int direction)
+        {
+            var stops = StringInfo.ParseCombiningCharacters(text).Append(text.Length).ToArray();
+            return direction < 0 ? stops.Where(s => s < from).DefaultIfEmpty(0).Max() : stops.Where(s => s > from).DefaultIfEmpty(text.Length).Min();
+        }
+        caret = Step(caret, -1);
+        foreach (var input in batch)
+        {
+            var key = input.Data.Keyboard;
+            var down = (key.Flags & Native.KeyUp) == 0;
+            if (key.Key == 0xa0) shift = down;
+            else if (down && (key.Flags & Native.Unicode) != 0)
+            {
+                var start = Math.Min(anchor, caret);
+                text = text[..start] + (char)key.Scan + text[Math.Max(anchor, caret)..];
+                caret = anchor = start + 1;
+            }
+            else if (down && key.Key is 0x25 or 0x27)
+            {
+                if (!shift && anchor != caret) caret = key.Key == 0x25 ? Math.Min(anchor, caret) : Math.Max(anchor, caret);
+                else caret = Step(caret, key.Key == 0x25 ? -1 : 1);
+                if (!shift) anchor = caret;
+            }
+        }
+        return (text, caret);
     }
 
     private static T OffThread<T>(Func<T> action)
