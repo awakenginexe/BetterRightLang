@@ -301,7 +301,7 @@ internal static class Program
             File.WriteAllText(html, "<!doctype html><meta charset='utf-8'><title>" + tag + "</title>" + (proseMirror
                 ? "<p>Disposable ProseMirror editor</p><div id='mount'></div>" + ProseMirrorPage + "{" + script + "}</script>"
                 : "<label for='owned'>Disposable BetterRightLang live test</label><br>" + field + "<script>" + script + "</script>"));
-            var start = new ProcessStartInfo(executable) { ArgumentList = { "--user-data-dir=" + Path.Combine(directory, "profile"), "--no-first-run", "--no-default-browser-check" }, UseShellExecute = false };
+            var start = new ProcessStartInfo(executable) { ArgumentList = { "--user-data-dir=" + Path.Combine(directory, "profile"), "--disable-extensions", "--no-first-run", "--no-default-browser-check" }, UseShellExecute = false };
             if (kind == "brave-google")
             {
                 start.ArgumentList.Add("--remote-debugging-port=0");
